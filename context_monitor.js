@@ -3214,11 +3214,606 @@
             }
         }
 
+        let sidebarQuotaHost = null;
+        let sidebarQuotaRoot = null;
+        let sidebarQuotaPortal = null;
+        let sidebarQuotaPortalRoot = null;
+        let sidebarQuotaPinned = false;
+        let sidebarQuotaHover = false;
+        let sidebarQuotaHoverTimer = null;
+        let sidebarQuotaCloseTimer = null;
+
+        function formatCompactResetTime(resetMs) {
+            if (typeof resetMs !== 'number' || !Number.isFinite(resetMs)) return '—';
+            const diffSec = Math.round((resetMs - Date.now()) / 1000);
+            if (diffSec <= 0) return '即将刷新';
+            if (diffSec < 60) return '不到1分后';
+            const mins = Math.floor(diffSec / 60);
+            if (mins < 60) return `${mins}分钟后`;
+            const hours = Math.floor(mins / 60);
+            const remMins = mins % 60;
+            if (hours < 24) {
+                return remMins > 0 ? `${hours}小时${remMins}分后` : `${hours}小时后`;
+            }
+            try {
+                const d = new Date(resetMs);
+                const mo = d.getMonth() + 1;
+                const da = d.getDate();
+                const hh = String(d.getHours()).padStart(2, '0');
+                const mm = String(d.getMinutes()).padStart(2, '0');
+                return `${mo}月${da}日 ${hh}:${mm}`;
+            } catch {
+                const days = Math.floor(hours / 24);
+                return `${days}天后`;
+            }
+        }
+
+        function buildSidebarQuotaRows() {
+            const rows = [];
+            const pushRow = (label, hit) => {
+                if (!hit || typeof hit.pct !== 'number') return;
+                rows.push({
+                    label,
+                    pct: Math.max(0, Math.min(100, Math.round(hit.pct))),
+                    fiveHourPct: hit.fiveHourPct ?? null,
+                    weeklyPct: hit.weeklyPct ?? null,
+                    resetMs: hit.resetMs ?? null,
+                });
+            };
+
+            const geminiPro = quotaState.models.neon || quotaState.models.carbon || quotaState.groups.gemini;
+            const geminiLight = quotaState.models.hydrogen;
+            const claudeGroup = quotaState.groups.claude || quotaState.models.sonnet || quotaState.models.opus;
+            const otherGroup = quotaState.groups.other;
+
+            pushRow('Gemini 4 旗舰', geminiPro);
+            if (geminiLight && geminiLight !== geminiPro) {
+                pushRow('Gemini 4 轻量', geminiLight);
+            }
+            pushRow('Claude 系列', claudeGroup);
+            if (otherGroup) {
+                pushRow('其他模型', otherGroup);
+            }
+            return rows;
+        }
+
+        function buildSidebarQuotaRowTitle(row) {
+            const parts = [`${row.label} 剩余 ${row.pct}%`];
+            if (row.fiveHourPct !== null) parts.push(`5小时限额剩余 ${row.fiveHourPct}%`);
+            if (row.weeklyPct !== null) parts.push(`每周限额剩余 ${row.weeklyPct}%`);
+            const resetTip = formatResetCountdown(row.resetMs);
+            if (resetTip) parts.push(resetTip);
+            return parts.join(' · ');
+        }
+
+        function ensureSidebarQuotaTrigger() {
+            if (sidebarQuotaHost && sidebarQuotaRoot) return;
+            sidebarQuotaHost = document.createElement('div');
+            sidebarQuotaHost.setAttribute('data-ag-localization-skip', 'true');
+            sidebarQuotaHost.style.cssText = 'display:block;width:100%;margin:0;padding:0;';
+            sidebarQuotaRoot = sidebarQuotaHost.attachShadow({ mode: 'open' });
+
+            const st = document.createElement('style');
+            st.textContent = `
+                :host { all: initial; display: block; width: 100%; font-family: inherit; }
+                .sq-btn {
+                    all: unset;
+                    box-sizing: border-box;
+                    width: 100%;
+                    display: flex;
+                    align-items: center;
+                    justify-content: space-between;
+                    gap: 8px;
+                    padding: 6px 8px;
+                    border-radius: 6px;
+                    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+                    font-size: 13px;
+                    line-height: 18px;
+                    cursor: pointer;
+                    color: var(--sq-fg, #374151);
+                    transition: background-color .14s ease, color .14s ease;
+                    user-select: none;
+                }
+                .sq-btn:hover, .sq-btn[aria-expanded="true"] {
+                    background: var(--sq-hover, rgba(0, 0, 0, 0.05));
+                }
+                :host([data-theme="dark"]) .sq-btn {
+                    color: var(--sq-fg-dark, #d1d5db);
+                }
+                :host([data-theme="dark"]) .sq-btn:hover,
+                :host([data-theme="dark"]) .sq-btn[aria-expanded="true"] {
+                    background: var(--sq-hover-dark, rgba(255, 255, 255, 0.08));
+                }
+                .sq-left {
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 8px;
+                    min-width: 0;
+                }
+                .sq-icon {
+                    width: 16px;
+                    height: 16px;
+                    flex: none;
+                    opacity: .82;
+                }
+                .sq-title {
+                    white-space: nowrap;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
+                }
+                .sq-right {
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 5px;
+                    flex: none;
+                    font-size: 12px;
+                }
+                .sq-pct {
+                    font-weight: 600;
+                    font-variant-numeric: tabular-nums;
+                }
+                .sq-chevron {
+                    width: 14px;
+                    height: 14px;
+                    opacity: .65;
+                    transition: transform .16s ease;
+                }
+                .sq-btn[aria-expanded="true"] .sq-chevron {
+                    transform: rotate(180deg);
+                }
+            `;
+
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.id = 'sq-trigger';
+            btn.className = 'sq-btn';
+            btn.setAttribute('aria-expanded', 'false');
+
+            const left = document.createElement('span');
+            left.className = 'sq-left';
+            const iconSvg = svgEl(
+                'svg',
+                { class: 'sq-icon', viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+                svgEl('circle', { cx: '12', cy: '12', r: '9' }),
+                svgEl('path', { d: 'M12 7v5l3 2' })
+            );
+            const titleEl = document.createElement('span');
+            titleEl.className = 'sq-title';
+            titleEl.textContent = '剩余用量';
+            left.appendChild(iconSvg);
+            left.appendChild(titleEl);
+
+            const right = document.createElement('span');
+            right.className = 'sq-right';
+            const pctEl = document.createElement('span');
+            pctEl.id = 'sq-min-pct';
+            pctEl.className = 'sq-pct';
+            pctEl.textContent = '--%';
+            const chevSvg = svgEl(
+                'svg',
+                { class: 'sq-chevron', viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+                svgEl('path', { d: 'm6 9 6 6 6-6' })
+            );
+            right.appendChild(pctEl);
+            right.appendChild(chevSvg);
+
+            btn.appendChild(left);
+            btn.appendChild(right);
+            sidebarQuotaRoot.appendChild(st);
+            sidebarQuotaRoot.appendChild(btn);
+
+            btn.addEventListener('pointerenter', () => {
+                clearTimeout(sidebarQuotaCloseTimer);
+                if (sidebarQuotaPinned) return;
+                sidebarQuotaHoverTimer = setTimeout(() => {
+                    sidebarQuotaHover = true;
+                    updateSidebarQuotaVisibility();
+                }, 180);
+            });
+            btn.addEventListener('pointerleave', () => {
+                clearTimeout(sidebarQuotaHoverTimer);
+                scheduleSidebarQuotaClose();
+            });
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                clearTimeout(sidebarQuotaHoverTimer);
+                clearTimeout(sidebarQuotaCloseTimer);
+                sidebarQuotaPinned = !sidebarQuotaPinned;
+                if (!sidebarQuotaPinned) sidebarQuotaHover = false;
+                if (sidebarQuotaPinned) void refreshQuotas(false);
+                updateSidebarQuotaVisibility();
+            });
+        }
+
+        function ensureSidebarQuotaPortal() {
+            if (sidebarQuotaPortal && sidebarQuotaPortalRoot) return;
+            sidebarQuotaPortal = document.createElement('div');
+            sidebarQuotaPortal.setAttribute('data-ag-localization-skip', 'true');
+            sidebarQuotaPortal.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483645;';
+            sidebarQuotaPortalRoot = sidebarQuotaPortal.attachShadow({ mode: 'open' });
+
+            const st = document.createElement('style');
+            st.textContent = `
+                :host { all: initial; }
+                .sq-card {
+                    position: fixed;
+                    pointer-events: auto;
+                    box-sizing: border-box;
+                    min-width: 236px;
+                    max-width: 296px;
+                    padding: 8px;
+                    border-radius: 12px;
+                    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+                    font-size: 13px;
+                    line-height: 18px;
+                    background: #ffffff;
+                    color: #1f2937;
+                    border: 1px solid rgba(15, 23, 42, 0.1);
+                    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
+                    user-select: none;
+                }
+                .sq-card[hidden] { display: none !important; }
+                :host([data-theme="dark"]) .sq-card {
+                    background: #1e2025;
+                    color: #e5e7eb;
+                    border-color: rgba(255, 255, 255, 0.12);
+                    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+                }
+                .sq-head {
+                    display: flex;
+                    align-items: center;
+                    justify-content: space-between;
+                    padding: 4px 8px 8px;
+                    font-weight: 600;
+                    font-size: 13px;
+                    color: inherit;
+                }
+                .sq-head-left {
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 7px;
+                }
+                .sq-head-icon {
+                    width: 15px;
+                    height: 15px;
+                    opacity: .8;
+                }
+                .sq-head-chev {
+                    width: 14px;
+                    height: 14px;
+                    opacity: .6;
+                    transform: rotate(180deg);
+                }
+                .sq-rows {
+                    display: flex;
+                    flex-direction: column;
+                    gap: 2px;
+                }
+                .sq-row {
+                    display: flex;
+                    align-items: center;
+                    justify-content: space-between;
+                    gap: 10px;
+                    padding: 6px 8px;
+                    border-radius: 8px;
+                    transition: background-color .12s ease;
+                }
+                .sq-row:hover {
+                    background: rgba(15, 23, 42, 0.05);
+                }
+                :host([data-theme="dark"]) .sq-row:hover {
+                    background: rgba(255, 255, 255, 0.07);
+                }
+                .sq-row-name {
+                    color: inherit;
+                    white-space: nowrap;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
+                }
+                .sq-row-meta {
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 8px;
+                    flex: none;
+                    font-variant-numeric: tabular-nums;
+                }
+                .sq-row-pct {
+                    font-weight: 600;
+                    font-size: 12.5px;
+                }
+                .sq-row-time {
+                    font-size: 12px;
+                    color: #6b7280;
+                }
+                :host([data-theme="dark"]) .sq-row-time {
+                    color: #9ca3af;
+                }
+                .sq-empty {
+                    padding: 8px;
+                    font-size: 12px;
+                    color: #6b7280;
+                    text-align: center;
+                }
+                :host([data-theme="dark"]) .sq-empty {
+                    color: #9ca3af;
+                }
+                .sq-sep {
+                    height: 1px;
+                    margin: 6px 4px;
+                    background: rgba(15, 23, 42, 0.08);
+                }
+                :host([data-theme="dark"]) .sq-sep {
+                    background: rgba(255, 255, 255, 0.1);
+                }
+                .sq-foot {
+                    all: unset;
+                    box-sizing: border-box;
+                    width: 100%;
+                    display: flex;
+                    align-items: center;
+                    justify-content: space-between;
+                    gap: 8px;
+                    padding: 6px 8px;
+                    border-radius: 8px;
+                    font-size: 12px;
+                    color: #6b7280;
+                    cursor: pointer;
+                    transition: background-color .12s ease, color .12s ease;
+                }
+                .sq-foot:hover {
+                    background: rgba(15, 23, 42, 0.05);
+                    color: #111827;
+                }
+                :host([data-theme="dark"]) .sq-foot {
+                    color: #9ca3af;
+                }
+                :host([data-theme="dark"]) .sq-foot:hover {
+                    background: rgba(255, 255, 255, 0.07);
+                    color: #f3f4f6;
+                }
+                .sq-foot-action {
+                    font-weight: 500;
+                }
+            `;
+
+            const card = document.createElement('div');
+            card.id = 'sq-card';
+            card.className = 'sq-card';
+            card.hidden = true;
+
+            const head = document.createElement('div');
+            head.className = 'sq-head';
+            const headLeft = document.createElement('span');
+            headLeft.className = 'sq-head-left';
+            headLeft.appendChild(svgEl(
+                'svg',
+                { class: 'sq-head-icon', viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+                svgEl('circle', { cx: '12', cy: '12', r: '9' }),
+                svgEl('path', { d: 'M12 7v5l3 2' })
+            ));
+            const headTitle = document.createElement('span');
+            headTitle.textContent = '剩余用量';
+            headLeft.appendChild(headTitle);
+            head.appendChild(headLeft);
+            head.appendChild(svgEl(
+                'svg',
+                { class: 'sq-head-chev', viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+                svgEl('path', { d: 'm6 9 6 6 6-6' })
+            ));
+
+            const rowsWrap = document.createElement('div');
+            rowsWrap.id = 'sq-rows';
+            rowsWrap.className = 'sq-rows';
+
+            const sep = document.createElement('div');
+            sep.className = 'sq-sep';
+
+            const foot = document.createElement('button');
+            foot.type = 'button';
+            foot.id = 'sq-foot';
+            foot.className = 'sq-foot';
+            const footStatus = document.createElement('span');
+            footStatus.id = 'sq-foot-status';
+            const footAction = document.createElement('span');
+            footAction.id = 'sq-foot-action';
+            footAction.className = 'sq-foot-action';
+            footAction.textContent = '点击刷新';
+            foot.appendChild(footStatus);
+            foot.appendChild(footAction);
+
+            card.appendChild(head);
+            card.appendChild(rowsWrap);
+            card.appendChild(sep);
+            card.appendChild(foot);
+
+            sidebarQuotaPortalRoot.appendChild(st);
+            sidebarQuotaPortalRoot.appendChild(card);
+
+            card.addEventListener('pointerdown', (e) => e.stopPropagation());
+            card.addEventListener('pointerenter', () => {
+                clearTimeout(sidebarQuotaCloseTimer);
+            });
+            card.addEventListener('pointerleave', () => {
+                scheduleSidebarQuotaClose();
+            });
+            foot.addEventListener('click', (e) => {
+                e.stopPropagation();
+                footAction.textContent = '刷新中...';
+                void refreshQuotas(true).finally(() => {
+                    renderSidebarQuotaTrigger();
+                    renderSidebarQuotaPortal();
+                });
+            });
+
+            (document.body || document.documentElement).appendChild(sidebarQuotaPortal);
+        }
+
+        function scheduleSidebarQuotaClose() {
+            clearTimeout(sidebarQuotaCloseTimer);
+            sidebarQuotaCloseTimer = setTimeout(() => {
+                sidebarQuotaHover = false;
+                updateSidebarQuotaVisibility();
+            }, 180);
+        }
+
+        function renderSidebarQuotaTrigger() {
+            if (!sidebarQuotaHost || !sidebarQuotaRoot || !sidebarQuotaHost.isConnected) return;
+            const dark = detectDarkTheme(sidebarQuotaHost);
+            sidebarQuotaHost.setAttribute('data-theme', dark ? 'dark' : 'light');
+            const rows = buildSidebarQuotaRows();
+            const minPct = rows.length > 0 ? Math.min(...rows.map((r) => r.pct)) : null;
+            const pctEl = sidebarQuotaRoot.getElementById('sq-min-pct');
+            if (pctEl) {
+                pctEl.textContent = minPct !== null ? `${minPct}%` : '--%';
+                pctEl.style.color = getBatteryColor(minPct, dark);
+            }
+        }
+
+        function renderSidebarQuotaPortal() {
+            if (!sidebarQuotaPortal || !sidebarQuotaPortalRoot) return;
+            const dark = detectDarkTheme(sidebarQuotaHost);
+            sidebarQuotaPortal.setAttribute('data-theme', dark ? 'dark' : 'light');
+
+            const rowsWrap = sidebarQuotaPortalRoot.getElementById('sq-rows');
+            const footStatus = sidebarQuotaPortalRoot.getElementById('sq-foot-status');
+            const footAction = sidebarQuotaPortalRoot.getElementById('sq-foot-action');
+            if (!rowsWrap || !footStatus || !footAction) return;
+
+            const rows = buildSidebarQuotaRows();
+            rowsWrap.textContent = '';
+
+            if (rows.length === 0) {
+                const empty = document.createElement('div');
+                empty.className = 'sq-empty';
+                empty.textContent = quotaState.isFetching ? '正在读取配额数据...' : '暂无配额数据，可点击下方刷新';
+                rowsWrap.appendChild(empty);
+                footStatus.textContent = '等待同步配额';
+            } else {
+                for (const row of rows) {
+                    const rowEl = document.createElement('div');
+                    rowEl.className = 'sq-row';
+                    rowEl.title = buildSidebarQuotaRowTitle(row);
+
+                    const nameEl = document.createElement('span');
+                    nameEl.className = 'sq-row-name';
+                    nameEl.textContent = row.label;
+
+                    const metaEl = document.createElement('span');
+                    metaEl.className = 'sq-row-meta';
+                    const pctEl = document.createElement('span');
+                    pctEl.className = 'sq-row-pct';
+                    pctEl.textContent = `${row.pct}%`;
+                    pctEl.style.color = getBatteryColor(row.pct, dark);
+
+                    const timeEl = document.createElement('span');
+                    timeEl.className = 'sq-row-time';
+                    timeEl.textContent = formatCompactResetTime(row.resetMs);
+
+                    metaEl.appendChild(pctEl);
+                    metaEl.appendChild(timeEl);
+                    rowEl.appendChild(nameEl);
+                    rowEl.appendChild(metaEl);
+                    rowsWrap.appendChild(rowEl);
+                }
+                const minPct = Math.min(...rows.map((r) => r.pct));
+                footStatus.textContent = minPct <= 20
+                    ? '部分配额告急'
+                    : (minPct <= 50 ? '部分配额偏低' : '5小时窗口正常');
+            }
+            footAction.textContent = quotaState.isFetching ? '刷新中...' : '点击刷新';
+        }
+
+        function positionSidebarQuotaPortal() {
+            if (!sidebarQuotaPortalRoot || !sidebarQuotaHost || !sidebarQuotaHost.isConnected) return;
+            const card = sidebarQuotaPortalRoot.getElementById('sq-card');
+            if (!card || card.hidden) return;
+            const rect = sidebarQuotaHost.getBoundingClientRect();
+            const vw = window.innerWidth;
+            const vh = window.innerHeight;
+            const width = Math.max(rect.width, 236);
+            card.style.width = `${Math.min(width, 296)}px`;
+            const cardRect = card.getBoundingClientRect();
+            const left = Math.max(8, Math.min(rect.left, vw - cardRect.width - 8));
+            const top = Math.max(8, rect.top - cardRect.height - 6);
+            card.style.left = `${Math.round(left)}px`;
+            card.style.top = `${Math.round(Math.min(top, vh - cardRect.height - 8))}px`;
+        }
+
+        function updateSidebarQuotaVisibility() {
+            ensureSidebarQuotaPortal();
+            const card = sidebarQuotaPortalRoot ? sidebarQuotaPortalRoot.getElementById('sq-card') : null;
+            if (!card) return;
+            const canShow = Boolean(sidebarQuotaHost && sidebarQuotaHost.isConnected && isVisible(sidebarQuotaHost));
+            const open = Boolean((sidebarQuotaPinned || sidebarQuotaHover) && canShow);
+            if (sidebarQuotaRoot) {
+                const btn = sidebarQuotaRoot.getElementById('sq-trigger');
+                if (btn) btn.setAttribute('aria-expanded', String(open));
+            }
+            card.hidden = !open;
+            if (open) {
+                renderSidebarQuotaPortal();
+                positionSidebarQuotaPortal();
+            }
+        }
+
+        function closeSidebarQuota() {
+            sidebarQuotaPinned = false;
+            sidebarQuotaHover = false;
+            updateSidebarQuotaVisibility();
+        }
+
+        function findSidebarSettingsButton() {
+            const direct = document.querySelector('[data-testid="settings-button"]');
+            if (direct && isVisible(direct)) return direct;
+            const vh = window.innerHeight || 0;
+            const candidates = document.querySelectorAll('button, [role="button"]');
+            for (const el of candidates) {
+                if (!isVisible(el)) continue;
+                const rect = el.getBoundingClientRect();
+                if (rect.left > 360 || (vh > 0 && rect.bottom < vh - 180)) continue;
+                const txt = getBoundedText(el, 40).trim();
+                if (txt === '设置' || txt === 'Settings') return el;
+            }
+            return null;
+        }
+
+        function syncSidebarQuotaMount() {
+            try {
+                const settingsBtn = findSidebarSettingsButton();
+                if (!settingsBtn) {
+                    if (sidebarQuotaHost && sidebarQuotaHost.isConnected) sidebarQuotaHost.remove();
+                    closeSidebarQuota();
+                    return;
+                }
+                const parent = settingsBtn.parentElement;
+                if (!parent) return;
+                let container = parent;
+                let beforeNode = settingsBtn;
+                if (!parent.classList.contains('flex-col') && parent.parentElement && parent.parentElement.classList.contains('flex-col')) {
+                    container = parent.parentElement;
+                    beforeNode = parent;
+                }
+                ensureSidebarQuotaTrigger();
+                if (sidebarQuotaHost.parentElement !== container || sidebarQuotaHost.nextElementSibling !== beforeNode) {
+                    container.insertBefore(sidebarQuotaHost, beforeNode);
+                }
+                renderSidebarQuotaTrigger();
+                if (sidebarQuotaPinned || sidebarQuotaHover) {
+                    updateSidebarQuotaVisibility();
+                }
+            } catch {}
+        }
+
         function refreshAllQuotaBadges() {
             for (const inst of instances.values()) {
                 renderToolbarQuotaPill(inst);
             }
             enhanceOpenModelMenus();
+            renderSidebarQuotaTrigger();
+            if (sidebarQuotaPinned || sidebarQuotaHover) {
+                renderSidebarQuotaPortal();
+                positionSidebarQuotaPortal();
+            }
         }
 
         function ensureInstanceUi(inst, comp) {
@@ -3699,6 +4294,7 @@
                 }
             }
 
+            syncSidebarQuotaMount();
             if (!comps.length) return;
             ensureCardPortal();
 
@@ -3747,6 +4343,8 @@
         function isOwnUiTarget(target) {
             if (!target) return false;
             if (cardPortal && (target === cardPortal || cardPortal.contains(target))) return true;
+            if (sidebarQuotaHost && (target === sidebarQuotaHost || sidebarQuotaHost.contains(target))) return true;
+            if (sidebarQuotaPortal && (target === sidebarQuotaPortal || sidebarQuotaPortal.contains(target))) return true;
             if (target.nodeType === 1 && target.closest && target.closest('[data-ag-localization-skip="true"]')) return true;
             if (target.parentElement && target.parentElement.closest && target.parentElement.closest('[data-ag-localization-skip="true"]')) return true;
             for (const inst of instances.values()) {
@@ -3795,9 +4393,11 @@
 
         document.addEventListener('pointerdown', () => {
             if (pinnedOpen || hoverOpen) closeCard();
+            if (sidebarQuotaPinned || sidebarQuotaHover) closeSidebarQuota();
         });
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape' && (pinnedOpen || hoverOpen)) closeCard();
+            if (e.key === 'Escape' && (sidebarQuotaPinned || sidebarQuotaHover)) closeSidebarQuota();
         });
         document.addEventListener('focusin', scheduleSync);
         window.addEventListener('resize', () => {
@@ -3805,6 +4405,7 @@
                 fitInstanceLayout(inst, true);
             }
             positionCard();
+            positionSidebarQuotaPortal();
         });
 
         setInterval(() => {
